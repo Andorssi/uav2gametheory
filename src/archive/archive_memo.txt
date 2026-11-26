@@ -2,3 +2,11 @@ uav2game01.py ~ uav2game05.py
 
 これらのpythonファイルでは，UEの管理が領域ごとによるものであるため，client_area.txtを用いる．
 それ以降はCTCRWを導入し，座標管理になっている．
+
+uav2game06.py ~ uav2game10_1116fb.py
+
+CTCRWの導入
+自己最適の導入
+経路表の追加から置換への変更
+
+上記を追加．

@@ -1,4 +1,40 @@
+"""
+uav2game11.py(2026年11月26日作成)
+
+$$$ プログラム実行方法 $$$
+・通常実行（元の7x7, 200UE, 半径50m）
+    python uav2game11_uavcount.py
+
+・UAV10機，UE330台，9x9領域，初期座標ファイルがなければ作成
+    python uav2game11_uavcount.py --uav-count 10 --ue-count 330 --width 9 --height 9 --generate-positions
+
+・UE500台，11x11領域，固定乱数シード
+    python uav2game11_uavcount.py --ue-count 500 --width 11 --height 11 --generate-positions --position-seed 42 --seed 2026
+
+・領域の物理半径を75mに変更
+    python uav2game11_uavcount.py --hex-radius 75 --generate-positions
+
+・明示したUEファイルを使用
+    python uav2game11_uavcount.py --ue-count 330 --width 9 --height 9 --ue-file positions.txt
+
+$$$ コマンドライン上で可能な指定一覧 $$$
+---引数 ----------------- 説明 --------------------------- デフォルト値---
+--ue-count              UEの総数	                            200
+--uav-count             UAVの台数                               5
+--width                 六角格子の横方向の領域数                  7
+--height                六角格子の縦方向の領域数	              7
+--hex-radius            六角領域の半径[m]	                     50.0
+--ue-file	            使用するUE初期配置ファイルのパス	       自動決定
+--generate-positions	初期配置ファイルが存在しなければ新規生成	指定なし
+--position-seed	        UE初期配置生成用の乱数シード	           42
+--seed	                社会最適の選択・CTCRW用の乱数シード	       毎回ランダム
+----------------------------------------------------------------------------
+
+"""
+
 from collections import defaultdict, deque
+import argparse
+import json
 import csv
 import sys
 import traceback
@@ -33,10 +69,10 @@ HEX_RADIUS = 50.0       # 六角領域の中心から頂点までの距離[m]（
 SEED = random.SystemRandom().randrange(2**63)  # 実行ごとに変更する乱数シード（初期座標はTXTから取得）
 EPSILON = 0.1            # ε-greedyのランダム移動確率
 T_MAX = 500              # t=0で生成する初期軌道の最大計画ステップ数（無限ループ防止）
-OPERATION_MAX_STEPS = 25  # 実際に移動・収集する最大ステップ数（60秒×25=25分）
-SELF_GAIN_THRESHOLD = 2     # 自己最適の切り替えに必要な収集数増加（仮置き，1にも変更可能）
-SELF_MAX_PER_UAV = 3         # 自己最適の濫用防止：1機あたりの切り替え回数上限（仮置き）
-SELF_MAX_RECOVERY_HOPS = 2  # 社会最適の次の訪問先への復帰を最大2移動に制限
+OPERATION_MAX_STEPS = 30  # 実際に移動・収集する最大ステップ数（60秒×25=25分）
+SELF_GAIN_THRESHOLD = 1     # 自己最適の切り替えに必要な収集数増加（仮置き，1にも変更可能）
+SELF_MAX_PER_UAV = 25         # 自己最適の濫用防止：1機あたりの切り替え回数上限（仮置き）
+SELF_MAX_RECOVERY_HOPS = 3  # 自己最適による置換後，次の社会最適予定地へ最大Xマスで移動できることを条件とする
 # 実行結果は result/<プログラムファイル名>-YYYYMMDD/ に保存する．
 # 同じ日に複数回実行した場合は -02，-03... を付与し，前回の結果を上書きしない．
 RESULT_ROOT = Path(__file__).resolve().parent / "result"
@@ -50,6 +86,34 @@ CLIENT_POSITION_FILE = Path(__file__).resolve().parent / f"ue_positions_{len(U)}
 
 # パラメータ
 alpha = 0.1
+
+
+def get_uav_plot_settings():
+    """UAV台数に応じた描画色と位置オフセットを返す．"""
+    colors = ["tab:blue", "tab:orange", "tab:green", "tab:red", "tab:purple",
+              "tab:brown", "tab:pink", "tab:gray", "tab:olive", "tab:cyan"]
+    if len(D) > len(colors):
+        extra_count = len(D) - len(colors)
+        cmap = plt.get_cmap("hsv", extra_count + 1)
+        colors.extend(cmap(i) for i in range(extra_count))
+
+    offsets = {
+        0: (0.00, 0.00),
+        1: (0.14, 0.14),
+        2: (-0.14, 0.14),
+        3: (0.14, -0.14),
+        4: (-0.14, -0.14),
+    }
+    # 6機以上は中心から放射状にずらし，複数機の軌道を判別しやすくする．
+    for uav_id in D:
+        if uav_id < 5:
+            continue
+        extra_index = uav_id - 5
+        ring, slot = divmod(extra_index, 12)
+        angle = 2 * math.pi * (slot + 0.5 * (ring % 2)) / 12
+        radius = min(0.30 + ring * 0.08, 0.48)
+        offsets[uav_id] = (radius * math.cos(angle), radius * math.sin(angle))
+    return colors, offsets
 
 """
 add_client(u): uを追加する
@@ -77,7 +141,7 @@ class Field:
         self.prepare_recovery_table()  # サーバ側で事前計算して配布する想定の距離表
 
     def prepare_recovery_table(self):
-        """全49領域間の最短ホップ数を事前計算する．運用中にはBFSを実行しない．"""
+        """全領域間の最短ホップ数を事前計算する．運用中にはBFSを実行しない．"""
         self.recovery_distance = {}
         for start in I:
             distance = {start: 0}
@@ -261,7 +325,7 @@ class UEField:
     def set_clients(self):
         # 初期配置は毎回抽選せず，別プログラムで生成した座標ファイルから読み込む．
         if not CLIENT_POSITION_FILE.exists():
-            raise FileNotFoundError(f"UE初期座標ファイルが見つかりません: {CLIENT_POSITION_FILE}")
+            raise FileNotFoundError(f"UE初期座標ファイルが見つかりません: {CLIENT_POSITION_FILE}．新規作成する場合は --generate-positions を指定してください．")
         cu = self.load_client_file(CLIENT_POSITION_FILE)
         for client_id, (area_id, x, y) in cu.items():
             priority = 1  # 優先度は仮値．既存の優先度データとの連携は次段階
@@ -378,10 +442,13 @@ class UAV:
         self.area = start
         self.plan = []
         self.plan_index = 0         # 次に実行すべき社会最適リストの要素
-        self.mode = "SOCIAL"       # SOCIAL / RECOVERY
-        self.recovery_target = None  # 自己最適前に訪問予定だった領域
+        self.mode = "SOCIAL"       # SOCIAL / RECOVERY（旧復帰方式の属性は互換性のため残す）
+        self.recovery_target = None  # 自己最適前に訪問予定だった領域（置換方式では使用しない）
         self.selfish_count = 0
-        self.recovery_steps = 0
+        self.recovery_steps = 0     # 旧復帰方式の記録（置換方式では0）
+        self.skip_selfish_once = False  # SELF直後の1ステップは社会最適を強制する．
+        self.two_hop_steps = 0      # SELF直後の2マス移動回数
+        self.replacements = []      # (実行ステップ, 置換前の領域, 置換後の領域)
 
     def move(self, next_area):
         self.area = next_area
@@ -596,6 +663,8 @@ class Game:
         self.hybrid_log = []
         self.hybrid_paths = {uav.id: [B] for uav in self.uavs}
         self.step_history = []  # 社会最適のみ・ハイブリッドの比較用：ステップ別収集履歴
+        self.post_plan_steps = 0      # 初期経路終了後にハイブリッド方式で実行したステップ数
+        self.post_plan_collected = 0  # 初期経路終了後に収集したUE数
 
         FIGURE_DIR.mkdir(parents=True, exist_ok=True)
         self.ue_field.plot_client_positions()
@@ -635,9 +704,10 @@ class Game:
         return result
 
     def decide_hybrid_placement(self, t):
-        """社会最適の訪問順序を優先し，周囲1マスの単純比較でのみ自己最適を許可する．
+        """社会最適の予定領域を自己最適先で置換する．復帰ステップは追加しない．
 
-        社会最適・復帰中の行動を先に確定し，自己最適による新たな配置重複を避ける．
+        社会最適を基本とし，SELF直後の1ステップは強制的に次の予定領域へ進む．
+        そのときだけ最大2マス移動を許容する．
         元の社会最適が許可する同一領域への複数機配置は，ここでは変更しない．
         """
         placement = {}
@@ -646,32 +716,17 @@ class Game:
 
         # まずSOCIALの予定地を予約する．既存の社会最適の重複配置は維持する．
         for uav in sorted(self.uavs, key=lambda x: x.id):
-            if uav.mode != "RECOVERY":
-                target = uav.plan[uav.plan_index] if uav.plan_index < len(uav.plan) else uav.area
-                if self.field.recovery_distance[uav.area][target] > move_k:
-                    raise RuntimeError(f"UAV{uav.id}: SOCIALの次の予定領域まで1マスで移動できません ({uav.area} -> {target})")
-                placement[uav] = target
-                actions[uav] = "SOCIAL" if uav.plan_index < len(uav.plan) else "DONE"
-                social_reservations.add(target)
-
-        # RECOVERY中は自己最適を禁止し，事前計算表で元の次の予定地へ近づく．
-        recovery_reservations = set()
-        for uav in sorted(self.uavs, key=lambda x: x.id):
-            if uav.mode != "RECOVERY":
-                continue
-            target = uav.recovery_target
-            if uav.area == target:
-                next_area = target
+            target = uav.plan[uav.plan_index] if uav.plan_index < len(uav.plan) else uav.area
+            distance = self.field.recovery_distance[uav.area][target]
+            max_hops = SELF_MAX_RECOVERY_HOPS if uav.skip_selfish_once else move_k
+            if distance > max_hops:
+                raise RuntimeError(f"UAV{uav.id}: SOCIALの次の予定領域まで{max_hops}マス以内で移動できません ({uav.area} -> {target})")
+            placement[uav] = target
+            if uav.plan_index >= len(uav.plan):
+                actions[uav] = "DONE"
             else:
-                choices = self.field.get_recovery_candidates(uav.area, target)
-                next_area = next((area for area in choices if area not in social_reservations and area not in recovery_reservations), None)
-                if next_area is None:
-                    # 既存の社会最適では同一領域への複数機配置が可能．復帰が永久に止まることを避けるため，
-                    # 最短復帰経路が社会最適の予約領域と重なる場合に限り重複を許容する．
-                    next_area = next((area for area in choices if area not in recovery_reservations), uav.area)
-            placement[uav] = next_area
-            actions[uav] = "RECOVERY"
-            recovery_reservations.add(next_area)
+                actions[uav] = "SOCIAL_2HOP" if distance > move_k else "SOCIAL"
+            social_reservations.add(target)
 
         # 社会最適の予定に全機が従った場合の収集可能数を比較基準とする．
         social_gains = self.expected_collections(placement)
@@ -680,10 +735,12 @@ class Game:
         selfish_gains = {}
 
         for uav in sorted(self.uavs, key=lambda x: x.id):
-            if uav.mode == "RECOVERY" or uav.plan_index >= len(uav.plan) or uav.selfish_count >= SELF_MAX_PER_UAV:
+            # SELFの次のステップは必ず社会最適へ進む（連続SELFは禁止）．
+            if uav.skip_selfish_once or uav.plan_index >= len(uav.plan) or uav.selfish_count >= SELF_MAX_PER_UAV:
                 continue
 
             target = uav.plan[uav.plan_index]
+            next_target = uav.plan[uav.plan_index + 1] if uav.plan_index + 1 < len(uav.plan) else None
             candidates = sorted(self.field.get_k_rinsetu(uav.area, move_k))
             best_area = None
             best_gain = -1
@@ -692,17 +749,15 @@ class Game:
                 if area == target or area in reserved_areas or area in selfish_reservations:
                     continue
 
-                recovery_hops = self.field.recovery_distance[area][target]
-                if recovery_hops > SELF_MAX_RECOVERY_HOPS:
-                    continue
-                # 復帰を完了する時間がない逸脱は許容しない．
-                remaining_steps = OPERATION_MAX_STEPS - (t + 1)
-                if remaining_steps < recovery_hops:
+                # 予定領域を置換しても，次の社会最適予定領域へ最大2マスで進める候補だけ認める．
+                # 最後の計画領域を置換する場合は次の予定領域が存在しない．
+                next_hops = self.field.recovery_distance[area][next_target] if next_target is not None else 0
+                if next_hops > SELF_MAX_RECOVERY_HOPS:
                     continue
 
                 gain = min(M, len(self.field.areas[area].clients & self.remaining_true))
-                # 収集数を最大化し，同数なら復帰の近い領域を選択する．
-                if gain > best_gain or (gain == best_gain and best_area is not None and (recovery_hops, area) < (self.field.recovery_distance[best_area][target], best_area)):
+                # 収集数を最大化し，同数なら次の予定領域へ近い領域を選択する．
+                if gain > best_gain or (gain == best_gain and best_area is not None and (next_hops, area) < (self.field.recovery_distance[best_area][next_target] if next_target is not None else 0, best_area)):
                     best_area, best_gain = area, gain
 
             if best_area is not None and best_gain - social_gains[uav] >= SELF_GAIN_THRESHOLD:
@@ -714,36 +769,139 @@ class Game:
 
         return placement, actions, social_gains, selfish_gains
 
+    def decide_post_plan_placement(self):
+        """経路表終了後，最寄りの未収集UE領域を目標に1ホップずつ進む．
+
+        現在位置からの六角格子上の最短ホップ数で目標領域を決める．
+        他UAVに割り当てた収集枠（M台/機）を考慮し，目標の集中を抑える．
+        目標はUE移動後の最新の未収集UE分布から毎ステップ選び直す．
+        """
+        placement = {}
+        targets = {}
+        assigned_capacity = defaultdict(int)
+        remaining_by_area = {
+            area: len(self.field.areas[area].clients & self.remaining_true)
+            for area in I
+            if self.field.areas[area].clients & self.remaining_true
+        }
+
+        for uav in sorted(self.uavs, key=lambda x: x.id):
+            # 既に割り当てたUAVが回収できる分を除き，収集余地のある領域から選ぶ．
+            available_targets = [
+                area for area, count in remaining_by_area.items()
+                if count > assigned_capacity[area]
+            ]
+            if not available_targets:
+                placement[uav] = uav.area
+                targets[uav] = None
+                continue
+
+            # 最短距離優先，同距離なら割当て後の未収集数が多い領域を優先する．
+            target = min(available_targets, key=lambda area: (
+                self.field.recovery_distance[uav.area][area],
+                -min(M, remaining_by_area[area] - assigned_capacity[area]),
+                area
+            ))
+            targets[uav] = target
+            assigned_capacity[target] += M
+
+            # 目標が遠方でもmove_k以内の中継領域に移動する（テレポートしない）．
+            candidates = self.field.get_k_rinsetu(uav.area, move_k)
+            next_area = min(candidates, key=lambda area: (
+                self.field.recovery_distance[area][target],
+                self.field.recovery_distance[uav.area][area],
+                area
+            ))
+            placement[uav] = next_area
+
+        return placement, targets
+
+    def step_post_plan(self, t):
+        """ハイブリッド方式限定：初期経路終了後の残存UE収集フェーズ．"""
+        # UE移動 -> 最寄りの未収集UE領域を選択 -> UAV移動 -> 通信．
+        self.last_movement_stats = self.ue_field.move_clients(self.remaining_true)
+        placement, targets = self.decide_post_plan_placement()
+
+        move_hops = {}
+        for uav, next_area in placement.items():
+            distance = self.field.recovery_distance[uav.area][next_area]
+            if distance > move_k:
+                raise RuntimeError(f"UAV{uav.id}: POST_PLANの移動制限違反 ({uav.area} -> {next_area}, {distance}マス)")
+            move_hops[uav] = distance
+
+        self.move_uavs(placement)
+        collected_all = self.collect_clients(placement)
+        self.post_plan_steps += 1
+        self.post_plan_collected += len(collected_all)
+        actions = {uav: "POST_PLAN" for uav in self.uavs}
+        self.hybrid_actions = actions
+        for uav in self.uavs:
+            self.hybrid_paths[uav.id].append(uav.area)
+            uav.skip_selfish_once = False
+
+        self.step_history.append({
+            "step": t + 1,
+            "collected": len(collected_all),
+            "total_collected": len(U) - len(self.remaining_true),
+            "per_uav": dict(self.last_collected_by_uav),
+            "phase": "POST_PLAN",
+        })
+        self.hybrid_log.append({
+            "t": t,
+            "placement": {uav.id: placement[uav] for uav in self.uavs},
+            "plan_indices": {uav.id: uav.plan_index for uav in self.uavs},
+            "actions": {uav.id: actions[uav] for uav in self.uavs},
+            "social_gains": {uav.id: 0 for uav in self.uavs},
+            "selfish_gains": {},
+            "collected_per_uav": dict(self.last_collected_by_uav),
+            "collected": len(collected_all),
+            "move_hops": {uav.id: move_hops[uav] for uav in self.uavs},
+            "replaced_areas": {},
+            "post_plan_targets": {uav.id: targets[uav] for uav in self.uavs},
+        })
+        self.print_step(t, collected_all)
+
     def step_hybrid(self, t):
         # UE移動 -> 局所的な切り替え判定 -> UAV移動 -> 通信 の順に処理する．
         self.last_movement_stats = self.ue_field.move_clients(self.remaining_true)
         placement, actions, social_gains, selfish_gains = self.decide_hybrid_placement(t)
 
+        move_hops = {}
         for uav, next_area in placement.items():
-            if self.field.recovery_distance[uav.area][next_area] > move_k:
-                raise RuntimeError(f"UAV{uav.id}: 移動制限違反")
+            distance = self.field.recovery_distance[uav.area][next_area]
+            if distance > move_k and not (actions[uav] == "SOCIAL_2HOP" and uav.skip_selfish_once and distance <= SELF_MAX_RECOVERY_HOPS):
+                raise RuntimeError(f"UAV{uav.id}: 移動制限違反 ({uav.area} -> {next_area}, {distance}マス)")
+            move_hops[uav] = distance
 
         self.move_uavs(placement)
         collected_all = self.collect_clients(placement)
         for uav in self.uavs:
             self.hybrid_paths[uav.id].append(uav.area)
 
+        replaced_areas = {}
         for uav in self.uavs:
             action = actions[uav]
             if action == "SELF":
-                # 自己最適は1ステップで終了し，次から元の訪問予定領域へ復帰する．
-                uav.recovery_target = uav.plan[uav.plan_index]
-                uav.mode = "RECOVERY"
-                uav.selfish_count += 1
-            elif action == "RECOVERY":
-                uav.recovery_steps += 1
-                if uav.area == uav.recovery_target:
-                    uav.plan_index += 1
-                    uav.recovery_target = None
-                    uav.mode = "SOCIAL"
-            elif action == "SOCIAL":
-                # 社会最適の訪問予定地に到達したら，訪問順序リストを1つ進める．
+                # 自己最適の移動先で現在の社会最適予定領域を置換し，リストを1つ進める．
+                # [1, 5, 4, 3, 2] -> [1, 5, 6, 3, 2] のように領域4へは戻らない．
+                old_area = uav.plan[uav.plan_index]
+                uav.plan[uav.plan_index] = uav.area
+                uav.replacements.append((t + 1, old_area, uav.area))
+                replaced_areas[uav.id] = old_area
                 uav.plan_index += 1
+                uav.mode = "SOCIAL"
+                uav.recovery_target = None
+                uav.selfish_count += 1
+                uav.skip_selfish_once = True
+            elif action in ("SOCIAL", "SOCIAL_2HOP"):
+                # 置換後は元の予定領域を挟まず，次の社会最適予定領域へ進む．
+                # SELF直後のSOCIALのみ2マス移動を許容する．
+                if action == "SOCIAL_2HOP":
+                    uav.two_hop_steps += 1
+                uav.plan_index += 1
+                uav.skip_selfish_once = False
+            elif action == "DONE":
+                uav.skip_selfish_once = False
 
         self.hybrid_actions = actions
         self.step_history.append({
@@ -761,6 +919,8 @@ class Game:
             "selfish_gains": {uav.id: selfish_gains[uav] for uav in selfish_gains},
             "collected_per_uav": dict(self.last_collected_by_uav),
             "collected": len(collected_all),
+            "move_hops": {uav.id: move_hops[uav] for uav in self.uavs},
+            "replaced_areas": replaced_areas,
         })
         self.print_step(t, collected_all)
 
@@ -788,14 +948,19 @@ class Game:
         max_plan_length = max((len(uav.plan) for uav in self.uavs), default=0)
         executed_steps = 0
 
-        # 初期軌道はt=0で全て生成するが，実際の稼働は最大25ステップに制限する．
-        # tは0始まりなので，25ステップ実行する場合の最終ステップはt=24となる．
+        # 初期軌道はt=0で全て生成するが，実際の稼働はOPERATION_MAX_STEPSに制限する．
+        # tは0始まりなので，OPERATION_MAX_STEPSまで実行すると最終tはその1つ前になる．
+        # ハイブリッド方式のみ，経路表終了後に残存UEを最短ホップで追跡する．
+        # 社会最適のみは従来どおり初期計画を消費した時点で終了する．
         steps = OPERATION_MAX_STEPS if self.plan_mode == "hybrid" else min(max_plan_length, OPERATION_MAX_STEPS)
         for t in range(steps):
             if self.plan_mode == "hybrid":
                 if all(uav.plan_index >= len(uav.plan) and uav.mode == "SOCIAL" for uav in self.uavs):
-                    break
-                self.step_hybrid(t)
+                    if not self.remaining_true:
+                        break
+                    self.step_post_plan(t)
+                else:
+                    self.step_hybrid(t)
             else:
                 self.step(t)
             executed_steps += 1
@@ -804,25 +969,16 @@ class Game:
 
         self.executed_steps = executed_steps
         print()
-        print(f"初期計画の実行終了: {executed_steps}ステップ（最大{OPERATION_MAX_STEPS}ステップ）")
         print(f"実行時間: {executed_steps * STEP_DURATION / 60:.1f}分")
         print(f"収集済UE総数: {len(U) - len(self.remaining_true)}")
-        print(f"t=0の仮想計画での未収集UE数: {self.server.planned_remaining_count}")
+        print(f"事前計算による未収集UE数: {self.server.planned_remaining_count}")
         print(f"実際の未収集UE数: {len(self.remaining_true)}")
         if self.plan_mode == "hybrid":
-            print("自己最適回数:", {uav.id: uav.selfish_count for uav in self.uavs})
-            print("復帰状態で移動したステップ数:", {uav.id: uav.recovery_steps for uav in self.uavs})
+            print(f"経路表終了後の追加収集: {self.post_plan_steps}ステップ，収集済UE数: {self.post_plan_collected}")
             self.plot_hybrid_execution()
             self.export_hybrid_log()
-        if self.remaining_true:
-            if executed_steps == OPERATION_MAX_STEPS and executed_steps < max_plan_length:
-                print("最大稼働時間に達したため終了しました．未実行の初期軌道があります．")
-            if self.plan_mode == "hybrid":
-                print("未収集UEが残りました．社会最適の訪問順序と許可された局所的逸脱による収集を終了します．")
-            else:
-                print("未収集UEが残りました．初期軌道に基づく収集を終了します（自動再計画・自己最適への切り替えは行いません）．")
-        else:
-            print("全UEを収集しました．")
+            self.export_updated_plan()
+            self.export_route_summary()
 
     def print_step(self, t, collected_all):
         print()
@@ -835,7 +991,8 @@ class Game:
             suffix = f" ({selection})" if selection else ""
             if self.plan_mode == "hybrid":
                 action = self.hybrid_actions.get(uav, "SOCIAL")
-                suffix = f" ({action}, next_plan_index={uav.plan_index})"
+                hops = self.hybrid_log[-1]["move_hops"][uav.id] if self.hybrid_log else 0
+                suffix = f" ({action}, move_hops={hops}, next_plan_index={uav.plan_index})"
             print(f"  UAV{uav.id} -> area {uav.area}{suffix}")
 
         print("収集済UE数:", len(collected_all))
@@ -850,6 +1007,7 @@ class Game:
 
         for uav in self.uavs:
             uav.plan = plans[uav]
+            uav.initial_plan = list(uav.plan)  # 社会最適の元の計画を，置換後のリストと区別して保存する．
 
         print(f"initial plan created at t=0: {self.plan_mode}, epsilon={EPSILON}, move_k={move_k}")
         print(f"計画終了時の仮想未収集UE数: {self.server.planned_remaining_count}")
@@ -864,7 +1022,7 @@ class Game:
         output = FIGURE_DIR / output
         with open(output, "w", encoding="utf-8", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["step", "uav_id", "area", "action", "next_plan_index", "social_gain", "selfish_gain", "actual_collected"])
+            writer.writerow(["step", "uav_id", "area", "action", "next_plan_index", "social_gain", "selfish_gain", "actual_collected", "move_hops", "replaced_from", "replaced_to", "post_plan_target"])
             for record in self.hybrid_log:
                 for uav in self.uavs:
                     uav_id = uav.id
@@ -872,14 +1030,56 @@ class Game:
                         record["t"] + 1, uav_id, record["placement"][uav_id],
                         record["actions"][uav_id], record["plan_indices"][uav_id],
                         record["social_gains"][uav_id], record["selfish_gains"].get(uav_id, ""),
-                        record["collected_per_uav"].get(uav_id, 0)
+                        record["collected_per_uav"].get(uav_id, 0),
+                        record["move_hops"][uav_id],
+                        record["replaced_areas"].get(uav_id, ""),
+                        record["placement"][uav_id] if uav_id in record["replaced_areas"] else "",
+                        record.get("post_plan_targets", {}).get(uav_id, "")
                     ])
         print(f"saved: {output}")
 
+    def export_updated_plan(self, output="updated_plan.csv"):
+        """自己最適による置換前後の経路表をUAVごとにCSVで出力する．"""
+        output = FIGURE_DIR / output
+        with open(output, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["uav_id", "plan_index", "initial_area", "updated_area", "replaced", "visited"])
+            for uav in self.uavs:
+                for index, (initial_area, updated_area) in enumerate(zip(uav.initial_plan, uav.plan)):
+                    writer.writerow([uav.id, index, initial_area, updated_area, int(initial_area != updated_area), int(index < uav.plan_index)])
+        print(f"saved: {output}")
+
+    def export_route_summary(self, output="route_summary.txt"):
+        """社会最適の初期経路と実行した経路を，ステップを揃えてテキスト出力する．"""
+        output = FIGURE_DIR / output
+        # 実際に実行したステップだけを表示する．初期計画が先に終了している箇所は -- とする．
+        shown_steps = min(self.executed_steps, OPERATION_MAX_STEPS)
+        width = max(2, len(str(max(I))))
+        def format_row(values):
+            return "[" + ", ".join(f"{value:>{width}}" if value is not None else " " * (width - 2) + "--" for value in values) + "]"
+        lines =[]
+        steps = list(range(1, shown_steps + 1))
+        lines.append(f"経路表終了後の追加収集: {self.post_plan_steps}ステップ，収集UE数: {self.post_plan_collected}")
+        lines.append("社会最適が -- の部分では，ハイブリッドのみ最寄りの未収集UE領域へ移動する．")
+        lines.append("")
+        for uav in sorted(self.uavs, key=lambda x: x.id):
+            social = [uav.initial_plan[t] if t < len(uav.initial_plan) else None for t in range(shown_steps)]
+            actual = self.hybrid_paths[uav.id][1:shown_steps + 1]  # 初期位置Bは除く．
+            if len(actual) != shown_steps:
+                raise RuntimeError(f"UAV{uav.id}: 実行済み経路の長さが実行ステップ数と一致しません．")
+            lines.extend([
+                f"UAV{uav.id}（自己最適による置換: {len(uav.replacements)}回，2マス移動: {uav.two_hop_steps}回）",
+                f"  ステップ : {format_row(steps)}",
+                f"  社会最適 : {format_row(social)}",
+                f"  実際経路 : {format_row(actual)}",
+                "",
+            ])
+        output.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        print(f"saved: {output}")
+
     def plot_hybrid_execution(self, output="hybrid_executed_route.png"):
-        """初期計画ではなく，実際に実行した経路とSELF・RECOVERYの発生場所を表示する．"""
-        colors = ["tab:blue", "tab:orange", "tab:green", "tab:red", "tab:purple"]
-        offsets = [(0.00, 0.00), (0.14, 0.14), (-0.14, 0.14), (0.14, -0.14), (-0.14, -0.14)]
+        """初期計画ではなく，実際に実行した経路とSELF・SOCIAL_2HOPの発生場所を表示する．"""
+        colors, offsets = get_uav_plot_settings()
         fig, ax = plt.subplots(figsize=(11, 10))
         for area in I:
             x, y = self.field.area_center(area)
@@ -888,7 +1088,7 @@ class Game:
 
         for uav in self.uavs:
             color = colors[uav.id % len(colors)]
-            offx, offy = offsets[uav.id % len(offsets)]
+            offx, offy = offsets[uav.id]
             path = self.hybrid_paths[uav.id]
             xy = [self.field.area_center(area) for area in path]
             xs = [x + offx * HEX_RADIUS for x, y in xy]
@@ -896,12 +1096,12 @@ class Game:
             ax.plot(xs, ys, marker="o", markersize=3, linewidth=1.8, color=color, label=f"UAV{uav.id}")
             for i, record in enumerate(self.hybrid_log, start=1):
                 action = record["actions"][uav.id]
-                if action in ("SELF", "RECOVERY"):
+                if action in ("SELF", "SOCIAL_2HOP"):
                     ax.scatter([xs[i]], [ys[i]], marker="*" if action == "SELF" else "s", s=80 if action == "SELF" else 35, facecolors=color if action == "SELF" else "white", edgecolors=color, zorder=6)
                     if action == "SELF":
                         ax.annotate(str(i), (xs[i], ys[i]), xytext=(5, 6), textcoords="offset points", color=color, fontsize=7)
 
-        ax.set_title("Actual hybrid route (*: SELF, square: RECOVERY)")
+        ax.set_title("Actual hybrid route (*: SELF, square: 2-hop SOCIAL)")
         ax.set_aspect("equal")
         ax.axis("off")
         ax.legend(loc="upper right")
@@ -915,7 +1115,7 @@ class Game:
         # t=0の初期UE分布と，収集実行前に作成した全軌道を描画する．
         FIGURE_DIR.mkdir(parents=True, exist_ok=True)
         output = FIGURE_DIR / Path(output).name
-        colors = ["tab:blue", "tab:orange", "tab:green", "tab:red", "tab:purple"]
+        colors, offsets = get_uav_plot_settings()
 
         # 各領域をどのUAVが通るか記録
         passed_by = defaultdict(list)
@@ -981,13 +1181,7 @@ class Game:
         ax.scatter([p[0] for p in (u.position() for u in self.ue_field.clients.values())], [p[1] for p in (u.position() for u in self.ue_field.clients.values())], s=10, c="black", alpha=0.65, label="UE", zorder=3)
 
         # UAVごとの軌道線と時刻ラベル
-        offsets = {
-            0: (0.00,  0.00),
-            1: (0.14,  0.14),
-            2: (-0.14, 0.14),
-            3: (0.14, -0.14),
-            4: (-0.14, -0.14),
-        }
+        # オフセットはget_uav_plot_settings()でUAV台数に合わせて設定する．
 
         # 同じ領域に複数の時刻ラベルが来たときの追加ずらし
         label_offsets = [
@@ -1105,6 +1299,9 @@ def compare_results(social_game, hybrid_game):
             "remaining": len(social_game.remaining_true),
             "selfish_count": 0,
             "recovery_steps": 0,
+            "two_hop_steps": 0,
+            "post_plan_steps": 0,
+            "post_plan_collected": 0,
         },
         {
             "mode": "hybrid",
@@ -1114,6 +1311,9 @@ def compare_results(social_game, hybrid_game):
             "remaining": len(hybrid_game.remaining_true),
             "selfish_count": sum(uav.selfish_count for uav in hybrid_game.uavs),
             "recovery_steps": sum(uav.recovery_steps for uav in hybrid_game.uavs),
+            "two_hop_steps": sum(uav.two_hop_steps for uav in hybrid_game.uavs),
+            "post_plan_steps": hybrid_game.post_plan_steps,
+            "post_plan_collected": hybrid_game.post_plan_collected,
         },
     ]
     with open(summary_output, "w", encoding="utf-8-sig", newline="") as f:
@@ -1122,10 +1322,14 @@ def compare_results(social_game, hybrid_game):
         writer.writerows(summary)
 
     # 収集UE数の累積推移を同一グラフに表示する．
+    # 全UEを収集した方式は完了ステップまで描画し，その後はプロットしない．
+    # 経路表の終了などで未収集UEが残る方式は，従来どおり累積値を一定にして上限まで描画する．
     fig, ax = plt.subplots(figsize=(9, 5))
     steps = [row["step"] for row in comparison_rows]
-    ax.plot(steps, [row["social_cumulative"] for row in comparison_rows], marker="o", markersize=3, label="Social only")
-    ax.plot(steps, [row["hybrid_cumulative"] for row in comparison_rows], marker="s", markersize=3, label="Social + Selfish")
+    social_plot_end = social_game.executed_steps if not social_game.remaining_true else OPERATION_MAX_STEPS
+    hybrid_plot_end = hybrid_game.executed_steps if not hybrid_game.remaining_true else OPERATION_MAX_STEPS
+    ax.plot(steps[:social_plot_end], [row["social_cumulative"] for row in comparison_rows[:social_plot_end]], marker="o", markersize=3, label="Social only")
+    ax.plot(steps[:hybrid_plot_end], [row["hybrid_cumulative"] for row in comparison_rows[:hybrid_plot_end]], marker="s", markersize=3, label="Social + Selfish")
     ax.set_xlabel("Step")
     ax.set_ylabel("Cumulative collected UEs")
     ax.set_title("Data collection comparison (same initial conditions)")
@@ -1139,17 +1343,12 @@ def compare_results(social_game, hybrid_game):
     plt.close()
 
     print()
-    print("=" * 60)
-    print("社会最適のみ vs 社会最適＋自己最適（同一初期UE配置・乱数シード）")
     print(f"乱数シード: {SEED}")
     for record in summary:
         print(f"{record['mode']}: 収集済UE={record['collected']}, 未収集UE={record['remaining']}, 実行ステップ={record['executed_steps']}")
-    print(f"収集数の差（hybrid - social）: {summary[1]['collected'] - summary[0]['collected']}")
-    print(f"自己最適回数: {summary[1]['selfish_count']}, 復帰ステップ数: {summary[1]['recovery_steps']}")
     print(f"saved: {step_output}")
     print(f"saved: {summary_output}")
     print(f"saved: {plot_output}")
-
 
 class Tee:
     """ターミナルと結果ファイルの両方に同じ出力を書き込む．"""
@@ -1166,7 +1365,120 @@ class Tee:
             stream.flush()
 
 
+def positive_int(value):
+    """コマンドライン引数として正の整数だけを受け付ける．"""
+    try:
+        n = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("正の整数を指定してください．") from exc
+    if n <= 0:
+        raise argparse.ArgumentTypeError("1以上の整数を指定してください．")
+    return n
+
+
+def positive_float(value):
+    """コマンドライン引数として正の有限実数だけを受け付ける．"""
+    try:
+        n = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("正の数値を指定してください．") from exc
+    if not math.isfinite(n) or n <= 0:
+        raise argparse.ArgumentTypeError("0より大きい有限の数値を指定してください．")
+    return n
+
+
+def configure_experiment(args):
+    """実行前にU，D，I，格子の縦横，基地局，領域半径，入力ファイルをまとめて更新する．"""
+    global U, D, I, width, height, B, HEX_RADIUS, SEED, CLIENT_POSITION_FILE
+
+    # UAV数Dをコマンドライン指定に反映し，通信上限M，CTCRW，社会最適・自己最適の判定条件は変更しない．
+    U = list(range(args.ue_count))
+    D = list(range(args.uav_count))
+    width = args.width
+    height = args.height
+    I = list(range(width * height))
+    B = (height // 2) * width + (width // 2)  # 格子中央（7×7では従来どおり24）
+    HEX_RADIUS = args.hex_radius
+    if args.seed is not None:
+        SEED = args.seed
+
+    if args.ue_file is not None:
+        CLIENT_POSITION_FILE = Path(args.ue_file).expanduser().resolve()
+    elif width == 7 and height == 7 and HEX_RADIUS == 50.0:
+        # 既存の200UE/7×7データや，ue_positions_330.txt等のファイルをそのまま利用できる．
+        CLIENT_POSITION_FILE = Path(__file__).resolve().parent / f"ue_positions_{len(U)}.txt"
+    else:
+        # 異なる格子・物理サイズの座標を取り違えないよう，構成をファイル名に含める．
+        CLIENT_POSITION_FILE = Path(__file__).resolve().parent / f"ue_positions_{len(U)}_{width}x{height}_R{HEX_RADIUS:g}.txt"
+
+
+def generate_client_position_file(filename, position_seed):
+    """新しい条件の固定UE初期座標を一度だけ生成し，3列TXTに保存する．"""
+    if filename.exists():
+        print(f"既存のUE初期座標を利用: {filename}")
+        return False
+
+    rng = random.Random(position_seed)
+    field = Field()
+    filename.parent.mkdir(parents=True, exist_ok=True)
+    with filename.open("x", encoding="utf-8") as f:
+        for client_id in U:
+            area_id = rng.choice(I)
+            cx, cy = field.area_center(area_id)
+            while True:
+                dx = rng.uniform(-HEX_RADIUS, HEX_RADIUS)
+                dy = rng.uniform(-math.sqrt(3) * HEX_RADIUS / 2, math.sqrt(3) * HEX_RADIUS / 2)
+                if math.sqrt(3) * abs(dx) + abs(dy) > math.sqrt(3) * HEX_RADIUS:
+                    continue
+                x, y = round(cx + dx, 8), round(cy + dy, 8)
+                if field.find_area(x, y) == area_id:
+                    break
+            f.write(f"{client_id} {x:.1f} {y:.1f}\n")
+
+    print(f"UE初期座標ファイルを作成: {filename} (position_seed={position_seed})")
+    return True
+
+
+def parse_experiment_args():
+    parser = argparse.ArgumentParser(description="UAV情報収集シミュレーション：UE数・UAV数・六角格子のサイズを指定して社会最適とハイブリッドを比較する．")
+    parser.add_argument("--ue-count", type=positive_int, default=len(U), help=f"UE総数（既定値: {len(U)}）")
+    parser.add_argument("--uav-count", type=positive_int, default=len(D), help=f"UAV総数（既定値: {len(D)}）")
+    parser.add_argument("--width", type=positive_int, default=width, help=f"六角格子の横方向領域数（既定値: {width}）")
+    parser.add_argument("--height", type=positive_int, default=height, help=f"六角格子の縦方向領域数（既定値: {height}）")
+    parser.add_argument("--hex-radius", type=positive_float, default=HEX_RADIUS, help=f"六角領域の外接円半径[m]（既定値: {HEX_RADIUS:g}）")
+    parser.add_argument("--ue-file", type=Path, help="UE初期座標TXT（省略時はUE数・格子サイズからファイル名を決定）")
+    parser.add_argument("--generate-positions", action="store_true", help="初期座標TXTがなければ新規生成する（存在する場合は上書きしない）")
+    parser.add_argument("--position-seed", type=int, default=42, help="初期座標を新規生成する際の乱数シード（既定値: 42）")
+    parser.add_argument("--seed", type=int, help="社会最適の選択・CTCRWの乱数シード（省略時は従来どおり実行ごとに変更）")
+    return parser.parse_args()
+
+
+def export_experiment_config(args, position_generated):
+    """再現可能性のため，今回の環境設定を結果フォルダに保存する．"""
+    config = {
+        "ue_count": len(U), "uav_count": len(D), "area_count": len(I),
+        "grid_width": width, "grid_height": height, "hex_radius_m": HEX_RADIUS,
+        "base_area": B, "communication_limit_per_uav": M,
+        "operation_max_steps": OPERATION_MAX_STEPS, "self_max_per_uav": SELF_MAX_PER_UAV,
+        "self_max_recovery_hops": SELF_MAX_RECOVERY_HOPS,
+        "self_gain_threshold": SELF_GAIN_THRESHOLD, "ctcrw_beta": CTCRW_BETA,
+        "hybrid_post_plan_policy": "nearest_remaining_ue_area_one_hop",
+        "ctcrw_sigma": CTCRW_SIGMA, "seed": SEED,
+        "ue_position_file": str(CLIENT_POSITION_FILE),
+        "ue_position_seed_if_generated": args.position_seed if position_generated else None,
+        "ue_position_file_generated_this_run": position_generated,
+    }
+    output = FIGURE_DIR / "experiment_config.json"
+    output.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"実験条件: UE={len(U)}, UAV={len(D)}, grid={width}x{height} ({len(I)}領域), HEX_RADIUS={HEX_RADIUS:g}m, B={B}")
+    print(f"UE初期配置: {CLIENT_POSITION_FILE}")
+    print(f"saved: {output}")
+
+
+
 if __name__ == "__main__":
+    args = parse_experiment_args()
+    configure_experiment(args)
     FIGURE_DIR.mkdir(parents=True, exist_ok=False)
     # 実行ログを結果ディレクトリに保存し，ターミナルにも同じ内容を表示する．
     with (FIGURE_DIR / "result.txt").open("w", encoding="utf-8", buffering=1) as log_file:
@@ -1174,12 +1486,17 @@ if __name__ == "__main__":
             try:
                 print(f"結果保存先: {FIGURE_DIR}")
                 print(f"乱数シード: {SEED}")
-                print("社会最適のみと社会最適＋自己最適を，同じ初期条件で続けて実行します．")
+                position_generated = generate_client_position_file(CLIENT_POSITION_FILE, args.position_seed) if args.generate_positions else False
+                export_experiment_config(args, position_generated)
 
                 # 両方式で同じSEEDを使用し，初期UE配置・初期社会最適経路・CTCRWの乱数系列を揃える．
                 # 2つのGameは別インスタンスとして生成し，収集済みUE集合やUAV位置を独立に管理する．
                 social_game = Game("social")
                 social_game.run()
+
+                print("\n\n")
+                print("~"*60)
+                print("\n\n")
 
                 hybrid_game = Game("hybrid")
                 for social_uav, hybrid_uav in zip(social_game.uavs, hybrid_game.uavs):
